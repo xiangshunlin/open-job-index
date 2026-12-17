@@ -27,7 +27,7 @@ public class Scan {
  static String encodeJob(int i,String[] r,String[] a,long now,boolean alert){
   String[] names={"name","url","month","org","field","cd","skill","company","block","limit","salary"};
   String[] values={r[0],r[1],r[2],Feed.names[i],a[0],a[1],a[2],a[3],a[4],a[5],a[6]};
-  StringBuilder b=new StringBuilder("{\"found\":"+now+",\"alert\":"+alert);
+  StringBuilder b=new StringBuilder("{\"source\":"+i+",\"found\":"+now+",\"alert\":"+alert);
   for(int j=0;j<names.length;j++)b.append(",").append(q(names[j])).append(":").append(q(values[j]));
   return b.append("}").toString();
  }
@@ -40,10 +40,16 @@ public class Scan {
    try{Thread.sleep(650);return Feed.get(url);}finally{sem.release();}
  }
  static Page fetch(int i,long deadline)throws Exception{
-   List<String[]> rows=Feed.parse(i,get(Feed.urls[i]));
+   List<String[]> rows;
+   try{rows=Feed.parse(i,get(Feed.urls[i]));}
+   catch(java.net.SocketTimeoutException|java.net.SocketException temporary){
+    if(System.nanoTime()>deadline)throw temporary;
+    Thread.sleep(1200);rows=Feed.parse(i,get(Feed.urls[i]));
+   }
    Map<String,String> bodies=new HashMap<>();
    int left=4;
-   if(i<10)for(String[] r:rows){
+   if(i==30)rows.sort(Comparator.comparing(r->!r[0].contains("汇总")));
+   if(Feed.detail(i))for(String[] r:rows){
       if(r[2].compareTo(Fit.day(35))<0||state.containsKey("seen."+id(r[1])))continue;
       if(left--==0||System.nanoTime()>deadline)break;
       try{bodies.put(r[1],get(r[1]));}catch(IOException ignored){bodies.put(r[1],"");}
@@ -51,14 +57,14 @@ public class Scan {
    return new Page(i,rows,bodies);
  }
  static void collect(Page page,long now){
-  int i=page.index();
+  int i=page.index();counts[i]=page.rows().size();
   boolean init=!state.containsKey("source."+i);
   for(String[] r:page.rows()){
    if(!r[2].matches("20[0-9]{6}")||r[2].compareTo(Fit.day(35))<0||r[2].compareTo(Fit.day(0))>0)continue;
    String k=id(r[1]);
    if(state.containsKey("seen."+k))continue;
    String body=page.bodies().getOrDefault(r[1],"");
-   if(i<10 && body.isEmpty()){
+   if(Feed.detail(i) && body.isEmpty()){
      if(!page.bodies().containsKey(r[1])){if(init)state.setProperty("initial."+k,r[2]);continue;}
      if(init)state.setProperty("initial."+k,r[2]);
      String retry="retry."+k;
@@ -66,6 +72,9 @@ public class Scan {
    }
    state.remove("retry."+k);
    boolean baseline=init||state.remove("initial."+k)!=null;
+   if(i==30&&r[0].contains("汇总")&&!body.isEmpty()){
+    for(String[] link:Fit.partners(body,r[2]))record(i,link,link[3],now,baseline);
+   }
    if(i==7&&r[0].contains("汇总")&&!body.isEmpty()){
     for(var entry:Fit.splitDigest(body).entrySet()){
       String[] item={entry.getKey(),r[1]+"#item-"+Integer.toHexString(entry.getKey().hashCode()),r[2]};
@@ -84,7 +93,7 @@ public class Scan {
    String[] a=Fit.analyze(r[0],body,i);
    state.setProperty(d,r[2]);
    if(!a[4].isEmpty()||(!a[5].isEmpty()&&a[5].compareTo(Fit.day(0))<0))return;
-   if(a[0].isEmpty()&&a[1].isEmpty()&&a[2].isEmpty()&&a[3].isEmpty()&&!r[0].contains("四川"))return;
+   if(i!=30&&a[0].isEmpty()&&a[1].isEmpty()&&a[2].isEmpty()&&a[3].isEmpty()&&!r[0].contains("四川"))return;
    String dupe="title."+id(r[0].replaceAll("\\s+",""));
    if(state.containsKey(dupe))return;
    state.setProperty(dupe,r[2]);
@@ -108,13 +117,15 @@ public class Scan {
   }
   jobs.sort((a,b)->state.getProperty("sort."+b).compareTo(state.getProperty("sort."+a)));
   String rows=jobs.stream().limit(400).map(k->state.getProperty("job."+k)).collect(Collectors.joining(","));
-  String out="{\"schema\":1,\"last\":"+now+",\"good\":"+good+",\"failed\":"+errors+",\"jobs\":["+rows+"]}";
+  String out="{\"schema\":1,\"edition\":6,\"total\":"+Feed.urls.length+",\"counts\":"+Arrays.toString(counts)+",\"reasons\":"+reasons+",\"last\":"+now+",\"good\":"+good+",\"failed\":"+errors+",\"jobs\":["+rows+"]}";
   if(good==0)throw new IOException("No valid source. Keeping previous snapshot.");
   if(out.getBytes(UTF_8).length>950000)throw new IOException("Snapshot too large");
   save();Files.writeString(Path.of("jobs.json"),out,UTF_8);
   System.out.println(Instant.now()+" ok="+good+" failed="+errors+" matches="+jobs.size());
  }
 
+ static String reasons="{}";
+ static final int[] counts=new int[Feed.urls.length];
  public static void main(String[] args)throws Exception{
    load();
    long now=System.currentTimeMillis(),deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(43);
@@ -123,11 +134,12 @@ public class Scan {
    for(int n=0;n<Feed.urls.length;n++){int i=n;tasks.add(()->fetch(i,deadline));}
    List<Future<Page>> results=pool.invokeAll(tasks,66,TimeUnit.SECONDS);
    pool.shutdownNow();
-   List<Integer> errors=new ArrayList<>();
+   Arrays.fill(counts,-1);
+   List<Integer> errors=new ArrayList<>();StringJoiner why=new StringJoiner(",","{","}");
    for(int i=0;i<results.size();i++){
      try{collect(results.get(i).get(),now);}
-     catch(ExecutionException|CancellationException x){errors.add(i);System.out.println("Unavailable "+i+" "+Feed.names[i]);}
+     catch(ExecutionException|CancellationException x){errors.add(i);String reason=x instanceof CancellationException?"超时":Feed.reason(x.getCause());why.add(q(""+i)+":"+q(reason));System.out.println("Unavailable "+i+" "+Feed.names[i]+" "+reason);}
    }
-   finish(now,results.size()-errors.size(),errors);
+   reasons=why.toString();finish(now,results.size()-errors.size(),errors);
  }
 }
